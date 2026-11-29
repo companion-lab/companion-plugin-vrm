@@ -17,6 +17,7 @@ interface TauriInternals {
   invoke: (cmd: string, args?: Record<string, unknown>, options?: unknown) => Promise<unknown>;
   transformCallback: (callback?: (response: unknown) => void, once?: boolean) => number;
   metadata?: { currentWindow?: { label?: string }; currentWebview?: { label?: string } };
+  convertFileSrc?: (filePath: string, protocol?: string) => string;
 }
 
 function internals(): TauriInternals | undefined {
@@ -73,4 +74,14 @@ export function tauriInvoke<T = unknown>(
     return Promise.reject(new Error("Tauri IPC unavailable (not running inside companion)"));
   }
   return t.invoke(cmd, args) as Promise<T>;
+}
+
+/** Fetchable URL for a backend file path: the desktop asset protocol
+ *  (asset://localhost/…, scoped to the app-data plugins dirs in
+ *  tauri.conf.json) or the web bridge's /__bridge/asset HTTP route (same
+ *  scope) on browser pages. Undefined when the runtime exposes no converter
+ *  (plain browser runs). */
+export function convertFileSrcUrl(filePath: string): string | undefined {
+  const convert = internals()?.convertFileSrc;
+  return typeof convert === "function" ? convert(filePath) : undefined;
 }

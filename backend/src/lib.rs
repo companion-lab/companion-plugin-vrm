@@ -363,6 +363,25 @@ impl Library {
         Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
     }
 
+    /// Absolute path of the built-in demo model GLB, for frontends that fetch
+    /// it through the asset protocol / web-bridge asset route instead of
+    /// pulling a multi-MB base64 string through JSON IPC (the base64 round
+    /// trip serializes on the backend, then the page parses the whole frame
+    /// on its main thread — on web pages it also blocks the bridge socket's
+    /// other frames behind it). Frontends on hosts without the path command,
+    /// or that can't fetch the path (dev-checkout assets outside the
+    /// app-data scope), fall back to `op_load_builtin_model`.
+    fn op_builtin_model_path(&self) -> Result<String, String> {
+        let dir = self
+            .assets_model_dir()
+            .ok_or("built-in demo model assets are missing from the plugin package")?;
+        let path = dir.join("demo.glb");
+        if !path.is_file() {
+            return Err("built-in demo model file is missing".into());
+        }
+        Ok(path.to_string_lossy().into_owned())
+    }
+
     // ─── Built-in animation assets (assets/animations/*.vrma) ───
 
     /// Directory holding the built-in animation clips. Resolution mirrors
@@ -419,6 +438,22 @@ impl Library {
         let bytes = fs::read(dir.join(format!("{name}.vrma")))
             .map_err(|e| format!("read animation {name}: {e}"))?;
         Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
+
+    /// Absolute path of a built-in .vrma clip, fetchable like
+    /// `op_builtin_model_path` (same name validation as the base64 loader).
+    fn op_builtin_animation_path(&self, name: &str) -> Result<String, String> {
+        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+            return Err("invalid animation name".into());
+        }
+        let dir = self
+            .assets_animations_dir()
+            .ok_or("built-in animation assets are missing from the plugin package")?;
+        let path = dir.join(format!("{name}.vrma"));
+        if !path.is_file() {
+            return Err(format!("animation {name} not found"));
+        }
+        Ok(path.to_string_lossy().into_owned())
     }
 
     // ─── VRM Model operations (former tauri commands) ───
@@ -488,6 +523,22 @@ impl Library {
         }
         let bytes = fs::read(&target).map_err(|e| format!("read model: {e}"))?;
         Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
+
+    /// Absolute path of a custom model file, fetchable like
+    /// `op_builtin_model_path` (same resolution as `op_load_model`).
+    fn op_model_path(&self, id: String) -> Result<String, String> {
+        let stem = id.strip_prefix("custom:").unwrap_or(&id);
+        let clean = sanitize_name(stem);
+        let dir = self.models_dir()?;
+        let mut target = dir.join(format!("{clean}.vrm"));
+        if !target.exists() {
+            target = dir.join(format!("{clean}.glb"));
+        }
+        if !target.exists() {
+            return Err(format!("Model not found: {clean}"));
+        }
+        Ok(target.to_string_lossy().into_owned())
     }
 
     fn op_get_active_model(&self) -> Result<Option<String>, String> {
@@ -902,9 +953,19 @@ impl Library {
             "vrm.load_model" | "library.load_model" | "load_custom_model" => {
                 json_ok(self.op_load_model(arg("id")?)?)
             }
+            // Path variants of the loaders: the frontend fetches the file
+            // through the asset protocol / web-bridge asset route instead of
+            // pulling megabytes of base64 through JSON IPC (see
+            // op_builtin_model_path). Base64 variants stay for fallback.
+            "vrm.model_path" | "library.model_path" => {
+                json_ok(self.op_model_path(arg("id")?)?)
+            }
             // Built-in demo model, served from the plugin package assets.
             "vrm.load_builtin_model" | "library.load_builtin_model" | "load_builtin_model" => {
                 json_ok(self.op_load_builtin_model()?)
+            }
+            "vrm.builtin_model_path" | "library.builtin_model_path" => {
+                json_ok(self.op_builtin_model_path()?)
             }
             // Built-in .vrma clips (assets/animations/), served the same way.
             "vrm.list_builtin_animations" | "library.list_builtin_animations" => {
@@ -912,6 +973,9 @@ impl Library {
             }
             "vrm.load_builtin_animation" | "library.load_builtin_animation" => {
                 json_ok(self.op_load_builtin_animation(&arg("name")?)?)
+            }
+            "vrm.builtin_animation_path" | "library.builtin_animation_path" => {
+                json_ok(self.op_builtin_animation_path(&arg("name")?)?)
             }
             "vrm.delete_model" | "library.delete_model" | "delete_custom_model" => {
                 self.op_delete_model(arg("id")?)?;

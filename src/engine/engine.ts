@@ -33,13 +33,13 @@ import {
   registerCustom,
 } from "./idle/registry";
 import { loadVrma, parseVrmaAnimation } from "./idle/vrma-loader";
-import { base64ToArrayBuffer } from "./base64";
+import { base64ToArrayBuffer, arrayBufferToBase64 } from "./base64";
 import { IdleMixer, loadIdleMixer } from "./idle/idle-mixer";
 import { MOTION_SOURCE_VERSION } from "./idle/registry";
 import { coerceDisplay, DEFAULT_DISPLAY, type DisplaySettings } from "./display";
-import { pollCursorLook, setCursorLookEnabled } from "./cursor-look";
+import { pollCursorLook, setCursorLookEnabled, ensurePointerFallback } from "./cursor-look";
 import { captureCarryRoot, releaseCarryRoot, setCarryLean } from "./carry-lean";
-import { tauriListen } from "../vendor/tauri-events";
+import { tauriListen, convertFileSrcUrl } from "../vendor/tauri-events";
 // Shared backend-call retry: plugin-context invokes occasionally never
 // resolve on macOS (see retry.ts) — the boot sequence must converge.
 import { callWithRetry } from "../retry";
@@ -57,6 +57,13 @@ const DISPLAY_STORAGE_KEY = "display";
 
 const fpsFrom = (cap: FpsCap): number | null =>
   cap === "thirty" ? 30 : cap === "sixty" ? 60 : null;
+
+// Web-bridge browser page (the host's bridge.ts sets the flag before plugins
+// activate; covers both the :1421/app route and vite-dev ?web=1). A tab has
+// no desktop window: click-through pixel probes never run there, and the
+// host cursor poll would just be WebSocket round trips.
+const isWebBridgePage = (): boolean =>
+  typeof window !== "undefined" && "__COMPANION_WEB_BRIDGE__" in window;
 
 // ─── Engine error surface (drives the main-window error overlay) ───
 
@@ -94,6 +101,49 @@ function canvasPixelAlpha(
   } catch {
     return null;
   }
+}
+
+// ─── Big-asset loading: fetch by path, fall back to base64 ───
+
+/** Fetch model/animation bytes from the plugin backend. Prefers the backend's
+ *  `*_path` command + a fetch through the asset protocol (desktop) or the web
+ *  bridge's asset route (browser); falls back to the base64 command. The
+ *  base64 path costs a multi-MB JSON round trip: it serializes on the
+ *  backend, then the page parses the whole frame on its main thread — and on
+ *  web pages every other bridge frame (typing, invokes) queues behind it in
+ *  the socket's send order. The fallback covers host backends that predate
+ *  the path commands and paths that aren't fetchable (dev-checkout assets
+ *  outside the app-data scope). */
+async function fetchAssetBytes(
+  ctx: PluginContext,
+  pathMethod: string,
+  pathArgs: Record<string, unknown> | undefined,
+  base64Method: string,
+  base64Args: Record<string, unknown> | undefined,
+  base64Opts?: { timeoutMs: number; retries: number },
+): Promise<ArrayBuffer> {
+  const path = await callWithRetry(
+    () => ctx.backend.call<string>(pathMethod, pathArgs),
+    ctx.log,
+    pathMethod,
+  ).catch(() => null);
+  const url = path != null ? convertFileSrcUrl(path) : undefined;
+  if (url) {
+    try {
+      const res = await fetch(url);
+      // A scope-rejected path surfaces as a non-ok response, not a throw.
+      if (res.ok) return await res.arrayBuffer();
+    } catch {
+      /* fall through to the base64 loader */
+    }
+  }
+  const base64 = await callWithRetry(
+    () => ctx.backend.call<string>(base64Method, base64Args),
+    ctx.log,
+    base64Method,
+    base64Opts,
+  );
+  return base64ToArrayBuffer(base64);
 }
 
 // ─── Engine lifecycle ───
@@ -170,18 +220,30 @@ function runEngine(ctx: PluginContext, canvas: HTMLCanvasElement): () => void {
   const resolveModel = async (id: string): Promise<VRMHandle> => {
     // Model bytes come from this plugin's own backend: custom models from its
     // data dir, the built-in demo from the plugin package's own assets (the
-    // host ships no model files of its own). The base64 payload crosses IPC
-    // as a multi-MB string — during boot the busy webview can delay it past
-    // the default 8s timeout, and re-issuing would stack duplicate 20MB+
-    // transfers, so give each attempt more headroom and fewer retries.
-    const method = id.startsWith("custom:") ? "vrm.load_model" : "vrm.load_builtin_model";
-    const base64 = await callWithRetry(
-      () => ctx.backend.call<string>(method, { id }),
-      ctx.log,
-      "model bytes load",
-      { timeoutMs: 30_000, retries: 3 },
-    );
-    const handle = await loadVRM(await base64ToArrayBuffer(base64));
+    // host ships no model files of its own). Fetched over the asset protocol /
+    // web-bridge asset route when possible (see fetchAssetBytes). The base64
+    // fallback keeps extra headroom — during boot the busy webview can delay
+    // a multi-MB response past the default 8s timeout, and re-issuing would
+    // stack duplicate 20MB+ transfers, so each attempt gets more time and
+    // fewer retries.
+    const bytes = id.startsWith("custom:")
+      ? await fetchAssetBytes(
+          ctx,
+          "vrm.model_path",
+          { id },
+          "vrm.load_model",
+          { id },
+          { timeoutMs: 30_000, retries: 3 },
+        )
+      : await fetchAssetBytes(
+          ctx,
+          "vrm.builtin_model_path",
+          undefined,
+          "vrm.load_builtin_model",
+          undefined,
+          { timeoutMs: 30_000, retries: 3 },
+        );
+    const handle = await loadVRM(bytes);
     return handle;
   };
 
@@ -294,6 +356,10 @@ function runEngine(ctx: PluginContext, canvas: HTMLCanvasElement): () => void {
           maxPixelRatio: perf.max_pixel_ratio,
           fpsCap: fpsFrom(perf.fps_cap),
           antialias: perf.antialias,
+          // Desktop keeps the drawing buffer readable for the click-through
+          // pixel probe; a browser tab has no click-through, so skip the
+          // per-frame cost.
+          preserveDrawingBuffer: !isWebBridgePage(),
         });
         sceneRef.current = scene;
         idleMixerRef.current = new IdleMixer();
@@ -310,12 +376,14 @@ function runEngine(ctx: PluginContext, canvas: HTMLCanvasElement): () => void {
               "list_builtin_animations",
             );
             for (const name of names ?? []) {
-              const b64 = await callWithRetry(
-                () => ctx.backend.call<string>("vrm.load_builtin_animation", { name }),
-                ctx.log,
-                "load_builtin_animation",
+              const bytes = await fetchAssetBytes(
+                ctx,
+                "vrm.builtin_animation_path",
+                { name },
+                "vrm.load_builtin_animation",
+                { name },
               );
-              const anim = await parseVrmaAnimation(await base64ToArrayBuffer(b64));
+              const anim = await parseVrmaAnimation(bytes);
               if (/^idle/i.test(name)) {
                 setIdleClip(anim);
                 ctx.log.info("builtin idle clip loaded: ${name} (${anim.duration.toFixed(1)}s)");
@@ -324,7 +392,10 @@ function runEngine(ctx: PluginContext, canvas: HTMLCanvasElement): () => void {
                   name,
                   duration: anim.duration,
                   version: MOTION_SOURCE_VERSION,
-                  pose: { fmt: 6, source: b64 },
+                  // The registered def keeps the clip's base64 source (the
+                  // format persisted for custom motions); converting the
+                  // fetched bytes back is trivial at these clip sizes.
+                  pose: { fmt: 6, source: arrayBufferToBase64(bytes) },
                   anim,
                   description: "built-in ${name} animation",
                 } as never);
@@ -430,11 +501,19 @@ function runEngine(ctx: PluginContext, canvas: HTMLCanvasElement): () => void {
   });
   if (cancelled) offDisplay();
   else cleanups.push(offDisplay);
-  // Cursor tracking polls the host's window-local cursor; the idle pose
-  // blends the angles in (see cursor-look.ts).
-  const pollId = window.setInterval(pollCursorLook, 120);
-  if (cancelled) window.clearInterval(pollId);
-  else cleanups.push(() => window.clearInterval(pollId));
+  // Cursor tracking: the idle pose blends the angles in (see cursor-look.ts).
+  // Desktop pages poll the host's window-local cursor every 120ms. A
+  // web-bridge browser page skips the poll — every probe would be a pure
+  // WebSocket round trip, and the coords are relative to the desktop pet
+  // window anyway, not the tab. It uses the document pointermove fallback
+  // instead: real events, correct coordinates, zero IPC.
+  if (isWebBridgePage()) {
+    ensurePointerFallback();
+  } else {
+    const pollId = window.setInterval(pollCursorLook, 120);
+    if (cancelled) window.clearInterval(pollId);
+    else cleanups.push(() => window.clearInterval(pollId));
+  }
   // Host-global broadcast: idle-mixer changes reload the mixer config.
   void tauriListen("idle-mixer-changed", () => {
     idleMixerRef.current?.setConfig(loadIdleMixer());

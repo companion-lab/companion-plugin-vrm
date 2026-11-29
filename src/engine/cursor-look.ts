@@ -105,8 +105,13 @@ export function pollCursorLook(): void {
  *  probe path — duplicate target feeds are harmless (updateCursorLook
  *  smooths both) and this is what keeps the look alive on hosts without the
  *  probe commands. Module-lifetime like the state itself: the enabled gate
- *  is enough, engine remounts just keep writing to it. */
-function ensurePointerFallback(): void {
+ *  is enough, engine remounts just keep writing to it.
+ *
+ *  Also the primary cursor source on web-bridge browser pages (the engine
+ *  skips the 120ms cursor_global poll there): a tab has real pointermove
+ *  events, so polling the host cursor over the bridge would be ~8 pure
+ *  WebSocket round trips/second competing with the page's own invokes. */
+export function ensurePointerFallback(): void {
   if (state.fallbackInstalled || typeof document === "undefined") return;
   state.fallbackInstalled = true;
   document.addEventListener(

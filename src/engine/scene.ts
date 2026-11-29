@@ -5,12 +5,17 @@ export type RendererPerf = {
   maxPixelRatio: number;
   fpsCap: number | null;
   antialias: boolean;
+  /** Keep the drawing buffer readable between frames. Only the desktop
+   *  click-through pixel probe reads it — a web-bridge browser tab disables
+   *  click-through, so there it stays false (a known per-frame GPU cost). */
+  preserveDrawingBuffer?: boolean;
 };
 
 export const DEFAULT_RENDERER_PERF: RendererPerf = {
   maxPixelRatio: 1.5,
   fpsCap: 60,
   antialias: true,
+  preserveDrawingBuffer: true,
 };
 
 export type SceneHandle = {
@@ -39,8 +44,7 @@ export function createScene(canvas: HTMLCanvasElement, perf: RendererPerf = DEFA
     antialias: perf.antialias,
     alpha: true,
     premultipliedAlpha: false,
-    // Click-through hit-testing reads pixel alpha between frames.
-    preserveDrawingBuffer: true,
+    preserveDrawingBuffer: perf.preserveDrawingBuffer ?? true,
   });
   renderer.setClearColor(0x000000, 0);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
