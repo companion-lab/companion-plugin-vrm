@@ -176,6 +176,19 @@ function runEngine(ctx: PluginContext, canvas: HTMLCanvasElement): () => void {
   const idleMixerRef = { current: null as IdleMixer | null };
   const displayRef = { current: { ...DEFAULT_DISPLAY } as DisplaySettings };
   let swapGen = 0;
+  let shapingTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // The reply prompt/schema list every registered motion/emotion name, so any
+  // registry change must re-register it. Registration is bursty (activation's
+  // library push, bundled clip loads, an import's reload), so coalesce into a
+  // single refresh per burst instead of rebuilding the schema per entry.
+  const refreshShaping = () => {
+    if (shapingTimer !== null) clearTimeout(shapingTimer);
+    shapingTimer = setTimeout(() => {
+      shapingTimer = null;
+      if (!cancelled) registerAvatarReplyShaping(ctx);
+    }, 100);
+  };
 
   const applyDisplay = () => {
     sceneRef.current?.setDisplay(displayRef.current);
@@ -282,11 +295,16 @@ function runEngine(ctx: PluginContext, canvas: HTMLCanvasElement): () => void {
         lipsRef.current?.setViseme(name as never, weight);
       }
     },
-    registerMotion: (def) =>
+    registerMotion: (def) => {
       registerCustom(def as never, async (source) =>
         parseVrmaAnimation(await base64ToArrayBuffer(source)),
-      ),
-    registerEmotion: (def) => registerCustomEmotion(def as never),
+      );
+      refreshShaping();
+    },
+    registerEmotion: (def) => {
+      registerCustomEmotion(def as never);
+      refreshShaping();
+    },
     loadModel: async (source) => {
       if (source.base64) {
         const vrm = await loadVRM(await base64ToArrayBuffer(source.base64));
@@ -397,14 +415,18 @@ function runEngine(ctx: PluginContext, canvas: HTMLCanvasElement): () => void {
                   // fetched bytes back is trivial at these clip sizes.
                   pose: { fmt: 6, source: arrayBufferToBase64(bytes) },
                   anim,
-                  description: "built-in ${name} animation",
+                  description: `built-in ${name} animation`,
                 } as never);
-                ctx.log.info("builtin animation registered: ${name}");
+                ctx.log.info(`builtin animation registered: ${name}`);
               }
             }
+            // These clips register as customs after the reply shape was
+            // built, so the LLM's motion list would otherwise miss them
+            // (head_pet never appears anywhere else).
+            refreshShaping();
           } catch (err) {
             ctx.log.warn(
-              "builtin animation assets unavailable (${err instanceof Error ? err.message : String(err)}); using manual pose fallbacks",
+              `builtin animation assets unavailable (${err instanceof Error ? err.message : String(err)}); using manual pose fallbacks`,
             );
           }
         })();
@@ -526,6 +548,10 @@ function runEngine(ctx: PluginContext, canvas: HTMLCanvasElement): () => void {
 
   return () => {
     cancelled = true;
+    if (shapingTimer !== null) {
+      clearTimeout(shapingTimer);
+      shapingTimer = null;
+    }
     ctx.avatar.provide({}); // back to no-ops; live handlers died with the scene
     setCarryLean(null); // settle the carry pose; the root dies with the scene
     releaseCarryRoot();
