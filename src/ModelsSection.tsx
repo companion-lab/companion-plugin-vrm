@@ -6,7 +6,7 @@
 
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import type { PluginContext } from "@companion-lab/plugin";
-import { arrayBufferToBase64, makeLibraryApi, type ModelMeta } from "./backend";
+import { fileToBase64, makeLibraryApi, type ModelMeta } from "./backend";
 import { callWithRetry } from "./retry";
 
 function formatBytes(bytes: number): string {
@@ -119,8 +119,10 @@ export function ModelsSection({ ctx }: { ctx: PluginContext }) {
     setUploading(true);
     setError(null);
     try {
-      const arrayBuf = await file.arrayBuffer();
-      const base64 = arrayBufferToBase64(arrayBuf);
+      // Native async FileReader encode (off the main thread): the old
+      // file.arrayBuffer() + chunked btoa loop froze the window and built
+      // several full-size strings for multi-tens-of-MB models.
+      const base64 = await fileToBase64(file);
       const name = file.name.replace(/\.[^/.]+$/, "");
       const meta = await api.saveModel(name, base64);
       await handleSelect(meta.id);

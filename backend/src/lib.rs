@@ -618,8 +618,10 @@ impl Library {
         if !target.exists() {
             return Ok(None);
         }
-        let bytes = fs::read(&target).map_err(|e| format!("read model: {e}"))?;
-        let Some(img) = extract_glb_thumbnail(&bytes) else {
+        // Stream just the embedded image range instead of reading the whole
+        // model: a freshly imported multi-tens-of-MB VRM would otherwise stack
+        // a full-file allocation on top of the base64 import's memory spike.
+        let Some(img) = extract_glb_thumbnail_from_path(&target) else {
             return Ok(None);
         };
         // Only serve image bytes we can actually label; a wrong guess would put
@@ -1043,6 +1045,106 @@ pub fn extract_glb_thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
         off = end;
     }
     let v: serde_json::Value = serde_json::from_slice(json).ok()?;
+    match locate_thumbnail(&v)? {
+        ThumbRef::Data(bytes) => Some(bytes),
+        ThumbRef::Bin {
+            byte_offset,
+            byte_length,
+        } => {
+            let end = byte_offset.checked_add(byte_length)?;
+            bin.get(byte_offset..end).map(|s| s.to_vec())
+        }
+    }
+}
+
+/// Streaming thumbnail extraction for a model on disk. Reads only the GLB
+/// header, the JSON chunk, and (for a bufferView cover) the image's own BIN
+/// range — never the whole file. The in-memory [`extract_glb_thumbnail`] is the
+/// shared reference implementation; this exists because `op_model_thumbnail`
+/// used to `fs::read` the entire (often tens of MB) `.vrm` just to pull out the
+/// embedded cover, which stacked a full-file allocation on top of a fresh
+/// import's base64 memory spike. Returns `None` for any unreadable/non-GLB file
+/// or missing thumbnail, matching the in-memory path.
+pub fn extract_glb_thumbnail_from_path(path: &Path) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).ok()?;
+    if &header[0..4] != b"glTF" {
+        return None;
+    }
+
+    // The JSON chunk is always the first chunk.
+    let mut chunk_hdr = [0u8; 8];
+    file.read_exact(&mut chunk_hdr).ok()?;
+    if &chunk_hdr[4..8] != b"JSON" {
+        return None;
+    }
+    let json_len = u32::from_le_bytes(chunk_hdr[0..4].try_into().ok()?) as u64;
+    let json_data_start = 20u64; // 12-byte file header + 8-byte chunk header
+    let json_data_end = json_data_start.checked_add(json_len)?;
+    // Bound the JSON allocation by the real file size: a corrupt/huge chunk
+    // length must not make us allocate far past EOF.
+    if json_data_end > file_len {
+        return None;
+    }
+    let mut json = vec![0u8; json_len as usize];
+    file.read_exact(&mut json).ok()?;
+
+    let v: serde_json::Value = serde_json::from_slice(&json).ok()?;
+    match locate_thumbnail(&v)? {
+        ThumbRef::Data(bytes) => Some(bytes),
+        ThumbRef::Bin {
+            byte_offset,
+            byte_length,
+        } => {
+            // The BIN chunk header follows the JSON chunk, 4-byte aligned.
+            // Aligning json_data_end also tolerates writers whose declared
+            // JSON chunkLength excludes the trailing padding spaces.
+            let bin_hdr_off = (json_data_end + 3) & !3u64;
+            file.seek(SeekFrom::Start(bin_hdr_off)).ok()?;
+            let mut bin_hdr = [0u8; 8];
+            file.read_exact(&mut bin_hdr).ok()?;
+            if &bin_hdr[4..8] != b"BIN\0" {
+                return None;
+            }
+            let bin_chunk_len = u32::from_le_bytes(bin_hdr[0..4].try_into().ok()?) as u64;
+            let bin_data_start = bin_hdr_off + 8;
+            let range_start = bin_data_start.checked_add(byte_offset as u64)?;
+            let range_end = range_start.checked_add(byte_length as u64)?;
+            let bin_data_end = bin_data_start.checked_add(bin_chunk_len)?;
+            if range_end > bin_data_end || bin_data_end > file_len {
+                return None;
+            }
+            file.seek(SeekFrom::Start(range_start)).ok()?;
+            let mut buf = vec![0u8; byte_length];
+            file.read_exact(&mut buf).ok()?;
+            Some(buf)
+        }
+    }
+}
+
+/// Where an embedded thumbnail's bytes live inside a GLB/VRM.
+enum ThumbRef {
+    /// Image bytes decoded from an in-JSON `data:` URI.
+    Data(Vec<u8>),
+    /// The image is a BIN-chunk bufferView; offsets are relative to the start
+    /// of the BIN chunk's data.
+    Bin {
+        byte_offset: usize,
+        byte_length: usize,
+    },
+}
+
+/// Locate the embedded thumbnail in a parsed GLB JSON chunk across all three
+/// meta layouts seen in the wild (see [`extract_glb_thumbnail`]): VRM 0.x
+/// `meta.thumbnail` (an image index), VRM 0.x legacy `meta.texture` (a texture
+/// index, as written by older UniGLTF exporters like the bundled models), and
+/// VRM 1.0 `VRMC_vrm.meta.thumbnailImage` (a texture index).
+fn locate_thumbnail(v: &serde_json::Value) -> Option<ThumbRef> {
     let images = v.get("images")?.as_array()?;
     let textures = v.get("textures").and_then(|t| t.as_array());
     let views = v.get("bufferViews").and_then(|b| b.as_array());
@@ -1073,19 +1175,24 @@ pub fn extract_glb_thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
     }
     let image = images.get(image_idx?)?;
 
-    // Images may also arrive as a data URI inside the JSON itself.
+    // Images may also arrive as a data URI inside the JSON itself. An external
+    // (non-`data:`) URI isn't fetchable from the plugin backend: the `?` on
+    // strip_prefix resolves to no thumbnail rather than falling through to a
+    // bufferView the image doesn't have.
     if let Some(uri) = image.get("uri").and_then(|u| u.as_str()) {
         let payload = uri.strip_prefix("data:")?.split_once(',')?.1;
         use base64::Engine;
-        return base64::engine::general_purpose::STANDARD.decode(payload).ok();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(payload).ok()?;
+        return Some(ThumbRef::Data(bytes));
     }
 
     let view = views?.get(image.get("bufferView")?.as_u64()? as usize)?;
     let byte_offset = view.get("byteOffset").and_then(|b| b.as_u64()).unwrap_or(0) as usize;
     let byte_length = view.get("byteLength")?.as_u64()? as usize;
-    bin.get(byte_offset..byte_offset.checked_add(byte_length)?)?
-        .to_vec()
-        .into()
+    Some(ThumbRef::Bin {
+        byte_offset,
+        byte_length,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1281,6 +1388,54 @@ mod tests {
         );
         let img = extract_glb_thumbnail(&glb).expect("thumbnail from data uri");
         assert_eq!(img, bytes);
+    }
+
+    #[test]
+    fn extracts_thumbnail_from_path_streaming_only() {
+        let dir = temp_root("thumb-path");
+        let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+        // bufferView (VRM 0.x legacy texture index): the common UniGLTF layout.
+        let glb = minimal_glb(
+            &json!({
+                "images": [{ "bufferView": 0, "mimeType": "image/png" }],
+                "textures": [{ "source": 0 }],
+                "bufferViews": [{ "byteOffset": 0, "byteLength": png.len() }],
+                "extensions": { "VRM": { "meta": { "texture": 0 } } },
+            }),
+            &png,
+        );
+        let path = dir.join("model.glb");
+        fs::write(&path, &glb).unwrap();
+        let streamed =
+            extract_glb_thumbnail_from_path(&path).expect("streamed bufferView thumb");
+        assert_eq!(streamed, png);
+        // Streaming and whole-file parsers must agree on the same bytes.
+        assert_eq!(streamed, extract_glb_thumbnail(&glb).unwrap());
+
+        // data-URI (VRM 1.0 thumbnailImage): decoded from the JSON chunk alone,
+        // no BIN range read needed.
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let glb2 = minimal_glb(
+            &json!({
+                "images": [{ "uri": format!("data:image/png;base64,{b64}") }],
+                "textures": [{ "source": 0 }],
+                "bufferViews": [{ "byteOffset": 0, "byteLength": png.len() }],
+                "extensions": { "VRMC_vrm": { "meta": { "thumbnailImage": 0 } } },
+            }),
+            &[],
+        );
+        let path2 = dir.join("model2.glb");
+        fs::write(&path2, &glb2).unwrap();
+        let streamed2 =
+            extract_glb_thumbnail_from_path(&path2).expect("streamed data-uri thumb");
+        assert_eq!(streamed2, png);
+
+        // Missing / non-GLB files resolve to None rather than erroring/panicking.
+        assert!(extract_glb_thumbnail_from_path(&dir.join("missing.glb")).is_none());
+        let bad = dir.join("bad.glb");
+        fs::write(&bad, b"not a glb file").unwrap();
+        assert!(extract_glb_thumbnail_from_path(&bad).is_none());
     }
 
     // ── Motions: save / list / update / rename / delete roundtrip ──

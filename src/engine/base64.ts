@@ -9,6 +9,33 @@ export function arrayBufferToBase64(buffer: ArrayBufferLike): string {
   return btoa(binary);
 }
 
+/** Read a user-picked File/Blob as a BARE base64 string (no `data:` prefix) via
+ *  the webview's native encoder. FileReader runs the read+encode off the JS
+ *  main thread and avoids the manual chunked `btoa` loop's intermediate binary
+ *  string plus the extra `file.arrayBuffer()` copy — for multi-tens-of-MB VRM
+ *  models that loop froze the settings window for hundreds of ms and stacked
+ *  several full-size transient strings. The result still rides the JSON IPC
+ *  base64 path (`vrm.save_model`); this only removes the webview-side encode
+ *  cost and copies, not the IPC transfer itself. */
+export function fileToBase64(file: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = reader.result;
+      if (typeof result !== "string") {
+        reject(new Error("file could not be read as base64"));
+        return;
+      }
+      // readAsDataURL yields "data:<mime>;base64,<payload>"; the base64 payload
+      // contains no commas, so the first comma always ends the prefix.
+      const comma = result.indexOf(",");
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("file read failed"));
+    reader.readAsDataURL(file);
+  });
+}
+
 /** Decode base64 through the webview's native decoder (a data: URL fetch).
  *  For multi-megabyte payloads (VRM models, .vrma clips) this is far faster
  *  than a JS char-by-char loop and doesn't hold the main thread for the

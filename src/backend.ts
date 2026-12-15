@@ -9,8 +9,12 @@ import type { PluginContext } from "@companion-lab/plugin";
 // entries carry their original .vrma source; anything older has no playback
 // path and gets deleted on load (see fetchFreshLibrary in index.tsx).
 import { MOTION_SOURCE_VERSION } from "./engine/idle/registry";
+import { fileToBase64 } from "./engine/base64";
 
 export { MOTION_SOURCE_VERSION };
+// Re-exported so the settings sections keep importing the base64 helper from
+// the API layer (this module used to carry a host-port copy of the encoder).
+export { fileToBase64 };
 
 // ─── Shapes returned by the Rust backend (features/vrm/backend) ───
 
@@ -53,19 +57,6 @@ export type VrmaImportedPayload = {
   hipsPos?: unknown;
   expressions: Array<{ preset: string }>;
 };
-
-// ─── Shared with the host port of vrm/base64.ts ───
-
-const CHUNK = 0x8000;
-
-export function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
-  }
-  return btoa(binary);
-}
 
 // ─── API ───
 
@@ -129,7 +120,7 @@ async function importVrmaFile(
   ctx: PluginContext,
   file: File,
 ): Promise<VrmaImportedPayload> {
-  const data = arrayBufferToBase64(await file.arrayBuffer());
+  const data = await fileToBase64(file);
   const name = file.name.replace(/\.\w+$/, "");
   return new Promise<VrmaImportedPayload>((resolve, reject) => {
     const timeout = setTimeout(
