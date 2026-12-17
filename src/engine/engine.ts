@@ -7,6 +7,7 @@
 // Runs ONLY in the main window (the backdrop widget only exists there); in
 // the settings window the bus stays at no-ops, same as before.
 
+import { Vector3 } from "three";
 import { VRMUtils } from "@pixiv/three-vrm";
 import type { PluginContext } from "@companion-lab/plugin";
 import { createScene, frameLoop, type SceneHandle } from "./scene";
@@ -39,6 +40,7 @@ import { MOTION_SOURCE_VERSION } from "./idle/registry";
 import { coerceDisplay, DEFAULT_DISPLAY, type DisplaySettings } from "./display";
 import { pollCursorLook, setCursorLookEnabled, ensurePointerFallback } from "./cursor-look";
 import { captureCarryRoot, releaseCarryRoot, setCarryLean } from "./carry-lean";
+import { applySpringImpulse } from "./spring-impulse";
 import { tauriListen, convertFileSrcUrl } from "../vendor/tauri-events";
 // Shared backend-call retry: plugin-context invokes occasionally never
 // resolve on macOS (see retry.ts) — the boot sequence must converge.
@@ -54,6 +56,9 @@ type PerfConfigShape = {
 };
 
 const DISPLAY_STORAGE_KEY = "display";
+
+// Scratch for the per-frame carry root displacement (see the frame loop).
+const _carryDelta = new Vector3();
 
 const fpsFrom = (cap: FpsCap): number | null =>
   cap === "thirty" ? 30 : cap === "sixty" ? 60 : null;
@@ -464,6 +469,10 @@ function runEngine(ctx: PluginContext, canvas: HTMLCanvasElement): () => void {
 
         stopLoop = frameLoop(scene, (dt, t) => {
           const handle = handleRef.current;
+          // Model-local root position before this frame's carry smoothing;
+          // the delta after idleAnimation is exactly the carry root shift.
+          const rootX = handle?.scene.position.x ?? 0;
+          const rootY = handle?.scene.position.y ?? 0;
           exprRef.current?.update(dt);
           lipsRef.current?.update(dt);
           const busy = motionRef.current?.isActive() === true;
@@ -481,6 +490,19 @@ function runEngine(ctx: PluginContext, canvas: HTMLCanvasElement): () => void {
           // raw skeleton and run the remaining components — the reference
           // editor's applyPose → vrm.update order.
           if (handle) idleAnimation(handle, t, dt, exprRef.current);
+          if (handle?.vrm) {
+            // Spring-bone inertia for the carry shift: centered joints
+            // otherwise see none (spring-impulse.ts). Root units are
+            // stage-local, the impulse wants world units.
+            _carryDelta
+              .set(
+                handle.scene.position.x - rootX,
+                handle.scene.position.y - rootY,
+                0,
+              )
+              .multiplyScalar(scene.stage.scale.x);
+            applySpringImpulse(handle.vrm, _carryDelta);
+          }
           handle?.vrm?.update(dt);
           if (handle) postIdleAnimation(handle);
         });

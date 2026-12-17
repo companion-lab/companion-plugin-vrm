@@ -8,8 +8,10 @@
 //
 // The root shift is what sells the effect: three-vrm's spring-bone simulation
 // reacts to world-space bone movement, so hair, skirt, and ribbons swing as
-// if the character were really being carried. With no feed (release, or no
-// drag at all) the targets decay to zero and the character just stands.
+// if the character were really being carried. (Joints with a spring center
+// are simulated in center space and ignore the shift, so spring-impulse.ts
+// feeds the same motion into their verlet history.) With no feed (release,
+// or no drag at all) the targets decay to zero and the character just stands.
 
 import type { Vector3 } from "three";
 
