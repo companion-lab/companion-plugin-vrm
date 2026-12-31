@@ -41,7 +41,7 @@ import { coerceDisplay, DEFAULT_DISPLAY, type DisplaySettings } from "./display"
 import { pollCursorLook, setCursorLookEnabled, ensurePointerFallback } from "./cursor-look";
 import { captureCarryRoot, releaseCarryRoot, setCarryLean } from "./carry-lean";
 import { applySpringImpulse } from "./spring-impulse";
-import { tauriListen, convertFileSrcUrl } from "../vendor/tauri-events";
+import { tauriListen, tauriInvoke, convertFileSrcUrl, currentWindowLabel } from "../vendor/tauri-events";
 // Shared backend-call retry: plugin-context invokes occasionally never
 // resolve on macOS (see retry.ts) — the boot sequence must converge.
 import { callWithRetry } from "../retry";
@@ -447,17 +447,36 @@ function runEngine(ctx: PluginContext, canvas: HTMLCanvasElement): () => void {
         applyDisplay();
 
         let initialId = "builtin:demo";
+        // A VRM window may be pinned to its own model (Settings → General →
+        // Avatar Windows). None means follow the global active model. Outside
+        // the desktop host (web bridge / plain browser) the host command is
+        // unavailable, so fall through to the active model.
+        let pinned: string | null = null;
         try {
-          const stored = await callWithRetry(
-            () => ctx.backend.call<string | null>("vrm.get_active_model"),
-            ctx.log,
-            "active model lookup",
-          );
-          if (stored) initialId = stored;
-        } catch (e) {
-          // Fall back to the demo model, but leave a trace: a silent catch
-          // here read as "the app always loads the demo model".
-          ctx.log.warn(`active model lookup failed: ${e instanceof Error ? e.message : String(e)}`);
+          const label = currentWindowLabel();
+          if (label) {
+            pinned = await tauriInvoke<string | null>("avatar_window_get_model", {
+              label,
+            });
+          }
+        } catch {
+          /* not running in the desktop host */
+        }
+        if (pinned) {
+          initialId = pinned;
+        } else {
+          try {
+            const stored = await callWithRetry(
+              () => ctx.backend.call<string | null>("vrm.get_active_model"),
+              ctx.log,
+              "active model lookup",
+            );
+            if (stored) initialId = stored;
+          } catch (e) {
+            // Fall back to the demo model, but leave a trace: a silent catch
+            // here read as "the app always loads the demo model".
+            ctx.log.warn(`active model lookup failed: ${e instanceof Error ? e.message : String(e)}`);
+          }
         }
         const vrm = await resolveModel(initialId);
         if (cancelled) {

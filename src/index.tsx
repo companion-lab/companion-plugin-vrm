@@ -17,32 +17,23 @@ import {
   type MotionMeta,
 } from "./backend";
 import { callWithRetry } from "./retry";
-import { currentWindowLabel } from "./vendor/tauri-events";
+import { currentWindowLabel, tauriInvoke, tauriListen } from "./vendor/tauri-events";
 import { ModelsSection } from "./ModelsSection";
+import { AvatarWindowsSection } from "./AvatarWindowsSection";
 import { MotionsSection } from "./MotionsSection";
 import { EmotionsSection } from "./EmotionsSection";
 import { DisplaySection } from "./DisplaySection";
 import { GraphicsSection } from "./PerfSection";
 import { IdleMixerSection } from "./IdleMixerSection";
 import {
+  isAvatarWindowLabel,
+  isPrimaryAvatarWindow,
+} from "./window-role";
+import {
   onEngineError,
   startAvatarEngine,
   stopAvatarEngine,
 } from "./engine/engine";
-
-/** True in the settings webview ("settings" label; loads settings.html).
- *  Used to keep a second .vrma responder from racing the main window's,
- *  whose "avatar is not available in this window" rejection would otherwise
- *  answer the importer first. Falls back to the page path if the Tauri
- *  window metadata is unavailable. */
-function isSettingsWindow(): boolean {
-  const label = currentWindowLabel();
-  if (label) return label !== "main";
-  return (
-    typeof location !== "undefined" &&
-    location.pathname.endsWith("/settings.html")
-  );
-}
 
 type LibrarySets = {
   motions: Array<{
@@ -151,37 +142,33 @@ export default definePlugin((ctx: PluginContext) => {
     slot: "main.backdrop",
     component: function AvatarCanvas() {
       const canvasRef = useRef<HTMLCanvasElement>(null);
+      const [message, setMessage] = useState<string | null>(null);
       useEffect(() => {
         const canvas = canvasRef.current;
         if (!canvas) return;
         startAvatarEngine(ctx, canvas);
         return () => stopAvatarEngine();
       }, []);
-      return (
-        <canvas
-          ref={canvasRef}
-          style={{
-            position: "fixed",
-            inset: 0,
-            width: "100%",
-            height: "100%",
-            pointerEvents: "none",
-          }}
-        />
-      );
-    },
-  });
-
-  // Engine / model-load failures surface here (the host's App.tsx used to
-  // own this; the state now lives where the failure happens).
-  ctx.main.registerWidget({
-    slot: "main.overlay",
-    component: function AvatarEngineError() {
-      const [message, setMessage] = useState<string | null>(null);
+      // Engine / model-load failures render inside the avatar widget itself,
+      // so avatar-only windows show them without rendering main.overlay (which
+      // carries chat/voice/pet widgets in the full web layout).
       useEffect(() => onEngineError(setMessage), []);
       const { ErrorOverlay } = ctx.ui;
-      if (!message) return null;
-      return <ErrorOverlay message={message} />;
+      return (
+        <>
+          <canvas
+            ref={canvasRef}
+            style={{
+              position: "fixed",
+              inset: 0,
+              width: "100%",
+              height: "100%",
+              pointerEvents: "none",
+            }}
+          />
+          {message && <ErrorOverlay message={message} />}
+        </>
+      );
     },
   });
 
@@ -228,6 +215,17 @@ export default definePlugin((ctx: PluginContext) => {
   // with the engine it configures). Same order band (100) as the core
   // sections; ties render in registration order, so idle mixer → motions →
   // emotions matches the order the host rendered them in.
+  // The entry point for spawning/managing VRM model windows: rendered at the
+  // top of the default General tab so it is visible as soon as Settings opens.
+  ctx.settings.registerSection({
+    id: "general.avatarWindows",
+    tabId: "general",
+    slot: "top",
+    order: 40,
+    component: function AvatarWindowsViaCtx() {
+      return <AvatarWindowsSection ctx={ctx} />;
+    },
+  });
   ctx.settings.registerSection({
     id: "model.models",
     tabId: "model",
@@ -309,14 +307,56 @@ export default definePlugin((ctx: PluginContext) => {
 
   void pushLibrary("register");
 
-  // ModelsSection: the active model changed → load it through the bus.
+  const currentLabel = currentWindowLabel();
+  const hasPinnedModel = async (): Promise<boolean> => {
+    if (!currentLabel) return false;
+    try {
+      const pinned = await tauriInvoke<string | null>("avatar_window_get_model", {
+        label: currentLabel,
+      });
+      return typeof pinned === "string" && pinned.length > 0;
+    } catch {
+      return false;
+    }
+  };
+
+  // ModelsSection: the active model changed → load it through the bus,
+  // unless this window is pinned to its own model (Avatar Windows section).
   ctx.events.on("model-changed", (payload) => {
     const id = (payload as { id?: unknown } | null)?.id;
     if (typeof id !== "string" || !id) return;
-    ctx.avatar.loadModel({ id }).catch((e) => {
-      ctx.log.warn(`model load failed: ${e instanceof Error ? e.message : String(e)}`);
+    void hasPinnedModel().then((pinned) => {
+      if (pinned) return;
+      ctx.avatar.loadModel({ id }).catch((e) => {
+        ctx.log.warn(`model load failed: ${e instanceof Error ? e.message : String(e)}`);
+      });
     });
   });
+
+  // Per-window model change from Settings → General → Avatar Windows.
+  void tauriListen<{ label?: string; modelId?: string | null }>(
+    "avatar-window-model-changed",
+    (payload) => {
+      if (!currentLabel || payload?.label !== currentLabel) return;
+      if (payload.modelId) {
+        ctx.avatar.loadModel({ id: payload.modelId }).catch((e) => {
+          ctx.log.warn(`model load failed: ${e instanceof Error ? e.message : String(e)}`);
+        });
+        return;
+      }
+      // null = follow the active model again.
+      void ctx.backend
+        .call<string | null>("vrm.get_active_model")
+        .then((active) => {
+          if (active) return ctx.avatar.loadModel({ id: active });
+        })
+        .catch((e) => {
+          ctx.log.warn(
+            `active model lookup failed: ${e instanceof Error ? e.message : String(e)}`,
+          );
+        });
+    },
+  ).catch(() => {});
 
   // Sections' Test buttons.
   ctx.events.on("motion-test", (name) => {
@@ -332,12 +372,36 @@ export default definePlugin((ctx: PluginContext) => {
   });
 
   // .vrma imports: parse against the live model, persist, answer the
-  // importer, then refresh the registered library. Main window only — see
-  // isSettingsWindow above.
-  if (!isSettingsWindow()) {
-    ctx.events.on("vrma-import-request", (payload) => {
-      void (async () => {
-        const p = (payload ?? {}) as { name?: unknown; data?: unknown };
+  // importer, then refresh the registered library. Only the primary
+  // (lowest-numbered) avatar window answers: a second responder would race
+  // the real one with an "avatar is not available in this window" rejection.
+  let isPrimaryAvatar = false;
+  const refreshPrimaryAvatar = async () => {
+    if (!isAvatarWindowLabel(currentLabel)) {
+      isPrimaryAvatar = false;
+      return;
+    }
+    try {
+      const list = await tauriInvoke<Array<{ label?: string }>>(
+        "avatar_window_list",
+      );
+      isPrimaryAvatar = isPrimaryAvatarWindow(
+        currentLabel,
+        (list ?? []).map((w) => w.label ?? ""),
+      );
+    } catch {
+      isPrimaryAvatar = false;
+    }
+  };
+  void refreshPrimaryAvatar();
+  void tauriListen("avatar-windows-changed", () => {
+    void refreshPrimaryAvatar();
+  }).catch(() => {});
+
+  ctx.events.on("vrma-import-request", (payload) => {
+    if (!isPrimaryAvatar) return;
+    void (async () => {
+      const p = (payload ?? {}) as { name?: unknown; data?: unknown };
         try {
           if (typeof p.name !== "string" || typeof p.data !== "string") {
             throw new Error("malformed vrma-import-request");
@@ -374,5 +438,4 @@ export default definePlugin((ctx: PluginContext) => {
         }
       })();
     });
-  }
 });
