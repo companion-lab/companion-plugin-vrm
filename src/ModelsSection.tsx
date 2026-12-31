@@ -6,8 +6,9 @@
 
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import type { PluginContext } from "@companion-lab/plugin";
-import { fileToBase64, makeLibraryApi, type ModelMeta } from "./backend";
+import { makeLibraryApi, type ModelMeta } from "./backend";
 import { callWithRetry } from "./retry";
+import { uploadModel, type UploadProgress } from "./upload";
 
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return "";
@@ -22,6 +23,7 @@ export function ModelsSection({ ctx }: { ctx: PluginContext }) {
   const [activeId, setActiveId] = useState<string>("builtin:demo");
   const [thumbs, setThumbs] = useState<Record<string, string | null>>({});
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -118,19 +120,20 @@ export function ModelsSection({ ctx }: { ctx: PluginContext }) {
     if (!file) return;
     setUploading(true);
     setError(null);
+    setUploadProgress({ sentBytes: 0, totalBytes: file.size });
     try {
-      // Native async FileReader encode (off the main thread): the old
-      // file.arrayBuffer() + chunked btoa loop froze the window and built
-      // several full-size strings for multi-tens-of-MB models.
-      const base64 = await fileToBase64(file);
-      const name = file.name.replace(/\.[^/.]+$/, "");
-      const meta = await api.saveModel(name, base64);
+      // Chunked staging avoids one full-size base64 JSON/IPC frame for large,
+      // texture-heavy VRMs (the Linux OOM/force-close path).
+      const meta = await uploadModel(ctx, file, (progress) =>
+        setUploadProgress(progress),
+      );
       await handleSelect(meta.id);
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setUploading(false);
+      setUploadProgress(null);
       if (fileRef.current) fileRef.current.value = "";
     }
   };
@@ -242,7 +245,13 @@ export function ModelsSection({ ctx }: { ctx: PluginContext }) {
         className="dropzone-btn"
       >
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="17 8 12 3 7 8" /><line x1="12" y1="3" x2="12" y2="15" /></svg>
-        <span>{uploading ? "Importing model..." : "Upload .vrm or .glb"}</span>
+        <span>
+          {uploading
+            ? uploadProgress
+              ? `Importing ${formatBytes(uploadProgress.sentBytes)} / ${formatBytes(uploadProgress.totalBytes)}...`
+              : "Importing model..."
+            : "Upload .vrm or .glb"}
+        </span>
       </button>
 
       {error && <div className="error-banner">{error}</div>}
