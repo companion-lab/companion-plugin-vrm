@@ -5,6 +5,7 @@ import type { MotionDelta, MotionState } from "./motion";
 import type { ExpressionController } from "../expression/controller";
 import { updateCursorLook } from "../cursor-look";
 import { updateCarryLean, type CarryLean } from "../carry-lean";
+import { applySeatedPose, seatedPoseWeight } from "../seat-pose";
 import type { VRMAnimation } from "@pixiv/three-vrm-animation";
 import { sampleVrmaPose } from "./motion";
 
@@ -541,6 +542,11 @@ export function idleAnimation(handle: VRMHandle, _t: number, dt: number, expr?: 
     }
   }
 
+  // The window-sitting pose intentionally overrides leg/hip rotations after
+  // idle and one-shot motions have written them. The upper body keeps the
+  // normal pose and all of its live reactions.
+  applySeatedPose(vrm.humanoid, vrmIsVrm0, dt);
+
   // Propagate the normalized rig onto the raw bones (autoUpdateHumanBones) —
   // the same sync the vrma-editor reference runs after posing the rig. The
   // engine loop's vrm.update(dt) call then advances expressions/lookAt/
@@ -572,7 +578,15 @@ export function postIdleAnimation(handle: VRMHandle): void {
   // cheap root clamp: push the avatar up when a foot sinks below rest
   // ground height. One-sided only (never pulls down) so it can't cancel
   // jumps or the clip's hips Y motion. Runs for absolute (custom) motions.
-  if (motionAbsolute && motionFade > 0.001 && groundReady) {
+  // Ground correction is for standing clips. While seated on a window edge the
+  // feet are supposed to hang below the old standing ground reference, so the
+  // correction would fight the pose and yank the hips upward.
+  if (
+    motionAbsolute &&
+    motionFade > 0.001 &&
+    groundReady &&
+    seatedPoseWeight() < 0.5
+  ) {
     const y = minFootY();
     if (y !== Infinity) {
       let lift = restGroundY - y;

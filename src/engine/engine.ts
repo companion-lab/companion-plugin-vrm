@@ -40,6 +40,7 @@ import { MOTION_SOURCE_VERSION } from "./idle/registry";
 import { coerceDisplay, DEFAULT_DISPLAY, type DisplaySettings } from "./display";
 import { pollCursorLook, setCursorLookEnabled, ensurePointerFallback } from "./cursor-look";
 import { captureCarryRoot, releaseCarryRoot, setCarryLean } from "./carry-lean";
+import { setSeatedPose } from "./seat-pose";
 import { applySpringImpulse } from "./spring-impulse";
 import { tauriListen, tauriInvoke, convertFileSrcUrl, currentWindowLabel } from "../vendor/tauri-events";
 // Shared backend-call retry: plugin-context invokes occasionally never
@@ -103,6 +104,76 @@ function canvasPixelAlpha(
     const px = new Uint8Array(4);
     gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
     return px[3];
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Lowest visible avatar row in window-local CSS coordinates (top-left origin).
+ * Called once at drag end by the host's window-sitting stick path, so a full
+ * buffer readback is acceptable. Scanning GL rows from the bottom up finds the
+ * feet/shadow edge without walking the whole image top-to-bottom.
+ */
+function canvasLowestOpaqueY(scene: SceneHandle): number | null {
+  try {
+    const gl = scene.renderer.getContext();
+    const width = gl.drawingBufferWidth;
+    const height = gl.drawingBufferHeight;
+    if (width <= 0 || height <= 0) return null;
+
+    const pixels = new Uint8Array(width * height * 4);
+    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+
+    const alphaThreshold = 12;
+    for (let glY = 0; glY < height; glY += 1) {
+      const rowStart = glY * width * 4;
+      for (let x = 0; x < width; x += 1) {
+        if (pixels[rowStart + x * 4 + 3] > alphaThreshold) {
+          const dpr = scene.renderer.getPixelRatio() || 1;
+          // glY is measured from the bottom. Convert the top edge of that
+          // physical row to CSS top-left coordinates.
+          return Math.max(0, (height - (glY + 1)) / dpr);
+        }
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// The hip bone sits inside the pelvis; the actual seated contact surface is a
+// little below it. This world-space drop is projected with the bone, so it
+// scales with the model and display transform instead of being a fixed CSS
+// guess.
+const SEAT_PELVIS_DROP_M = 0.12;
+const seatWorld = new Vector3();
+
+/** Projected pelvis/contact point in window-local CSS pixels. */
+function canvasSeatAnchor(
+  scene: SceneHandle,
+  vrm: VRMHandle["vrm"] | null | undefined,
+): { x: number; y: number } | null {
+  const humanoid = vrm?.humanoid;
+  const hips = humanoid?.getRawBoneNode("hips") ?? null;
+  if (!humanoid || !hips) return null;
+  try {
+    hips.getWorldPosition(seatWorld);
+    // The stage scale is the user's display scale; keep the pelvis offset in
+    // screen proportion to the rest of the model.
+    seatWorld.y -= SEAT_PELVIS_DROP_M * scene.stage.scale.y;
+    seatWorld.project(scene.camera);
+
+    const canvas = scene.renderer.domElement;
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    if (width <= 0 || height <= 0) return null;
+
+    const x = (seatWorld.x * 0.5 + 0.5) * width;
+    const y = (-seatWorld.y * 0.5 + 0.5) * height;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    return { x, y };
   } catch {
     return null;
   }
@@ -347,6 +418,16 @@ function runEngine(ctx: PluginContext, canvas: HTMLCanvasElement): () => void {
       const scene = sceneRef.current;
       return scene ? canvasPixelAlpha(scene, x, y) : null;
     },
+    lowestOpaqueY: () => {
+      const scene = sceneRef.current;
+      return scene ? canvasLowestOpaqueY(scene) : null;
+    },
+    seatAnchor: () => {
+      const scene = sceneRef.current;
+      const vrm = handleRef.current?.vrm;
+      return scene ? canvasSeatAnchor(scene, vrm) : null;
+    },
+    setSitting: (sitting) => setSeatedPose(sitting),
     setCarry: (lean) => setCarryLean(lean),
   });
 
@@ -595,6 +676,7 @@ function runEngine(ctx: PluginContext, canvas: HTMLCanvasElement): () => void {
     }
     ctx.avatar.provide({}); // back to no-ops; live handlers died with the scene
     setCarryLean(null); // settle the carry pose; the root dies with the scene
+    setSeatedPose(false);
     releaseCarryRoot();
     for (const off of cleanups) off();
     cleanups = [];
